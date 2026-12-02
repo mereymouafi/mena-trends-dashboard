@@ -5,6 +5,7 @@ import streamlit as st
 from config import COUNTRIES, INDUSTRIES, START, END, MIN_DATE, BATCHES, QUERY_GROUPS, INDUSTRY_GROUPS
 from trends import historical, live, TrendsError
 from gtab_engine import historical_gtab
+from serpapi_keys import configured_pool, save_primary_key, use_key_pool
 
 st.set_page_config(page_title='MENA Trends Intelligence', page_icon='📊', layout='wide')
 st.title('MENA Trends Intelligence')
@@ -17,7 +18,28 @@ if 'live_data' not in st.session_state:
 def csv_download(label, frame, name, key):
     st.download_button(label, frame.to_csv(index=False).encode('utf-8-sig'), name, 'text/csv', key=key)
 
+def new_key_pool():
+    return configured_pool()
+
+
+def show_key_result(pool):
+    if pool.events:
+        st.caption('Automatic credential failover occurred during this operation.')
+
+
 with st.sidebar:
+    with st.expander('SerpApi API key'):
+        with st.form('serpapi_primary_key_settings', clear_on_submit=True):
+            entered = st.text_input('API key', type='password', placeholder='Enter your SerpApi key')
+            submitted = st.form_submit_button('Save API key')
+            if submitted:
+                try:
+                    save_primary_key(entered)
+                except (ValueError, RuntimeError) as exc:
+                    st.error(str(exc))
+                else:
+                    st.success('Primary API key saved. New requests will use it.')
+        st.caption('Updates the local .env file. For private, local use only. The saved key is not displayed.')
     st.header('Research controls')
     geo = st.selectbox('Country', list(COUNTRIES), format_func=COUNTRIES.get)
     latest = min(END, datetime.now(timezone.utc).date() - timedelta(days=1))
@@ -30,12 +52,12 @@ with st.sidebar:
     if advanced:
         st.warning('First G-TAB run can be expensive. Saved banks and completed calibrations are reused for identical country, dates and keyword settings, even after restart. Leave force refresh off to resume. A forced refresh starts a new snapshot.')
     else:
-        st.info(f'Fast historical: {len(BATCHES)} requests per country ({10*len(BATCHES)} for all 10). Live: 1 per country/window.')
+        st.info(f'Fast historical: {len(BATCHES)} base requests per country ({10*len(BATCHES)} for all 10). Live: 1 per country/window. Credential failures may add attempts.')
     st.caption('Dates use UTC. Historical data is capped at yesterday; the current month is provisional.')
 
 hist_tab, live_tab, method_tab = st.tabs(['Historical research', 'Trending now', 'Methodology'])
 with hist_tab:
-    st.subheader('Monthly industry comparison')
+    st.subheader('Historical industry comparison')
     st.caption('Rankings are relative search-interest estimates for selected keyword baskets, not advertising spend or total industry size.')
     col1, col2 = st.columns(2)
     one = col1.button('Fetch selected country', type='primary')
@@ -46,21 +68,24 @@ with hist_tab:
         else:
             targets = list(COUNTRIES) if all_c else [geo]
             progress = st.progress(0)
+            pool = new_key_pool()
             for i, code in enumerate(targets):
                 with st.spinner(f'Loading {COUNTRIES[code]}…'):
                     try:
                         status = st.empty()
                         try:
-                            if advanced:
-                                result = historical_gtab(code, start, end, refresh, int(budget), status.caption)
-                            else:
-                                result = historical(code, start, end, refresh)
+                            with use_key_pool(pool):
+                                if advanced:
+                                    result = historical_gtab(code, start, end, refresh, int(budget), status.caption)
+                                else:
+                                    result = historical(code, start, end, refresh)
                             st.session_state.history[(code, start, end, method)] = result
                         finally:
                             status.empty()
                     except TrendsError as exc:
                         st.error(f'{COUNTRIES[code]}: {exc}')
                 progress.progress((i+1)/len(targets))
+            show_key_result(pool)
     result = st.session_state.history.get((geo, start, end, method))
     if result:
         monthly, ranks, quality = result
@@ -87,8 +112,36 @@ with hist_tab:
             st.caption(f"Earliest batch fetched: {quality['fetched_at']} · Anchor pairs: {quality['anchor_pairs']} · Worst batch median alignment deviation: {quality['relative_median_deviation']:.1%}")
             if quality['relative_median_deviation'] > .15:
                 st.warning('Anchor observations disagree noticeably. Treat rankings as low confidence.')
-        if monthly.notna().any().any():
-            st.plotly_chart(px.line(monthly.reset_index(), x='month', y=list(INDUSTRIES), labels={'value':'Relative interest (0–100)', 'variable':'Industry'}, title=COUNTRIES[geo]+' — monthly search interest'), use_container_width=True)
+        native = quality.get('industry_native')
+        cadence = None
+        if native is not None and len(native) >= 2:
+            cadence = native.index.to_series().diff().dropna().dt.days.median()
+        native_label = 'Daily' if cadence == 1 else 'Weekly' if cadence == 7 else None
+        choices = ['Monthly'] + ([native_label] if native_label else [])
+        resolution = st.radio('Chart time resolution', choices, horizontal=True,
+                              key='historical_resolution_' + '_'.join(choices))
+        if native_label != 'Daily':
+            st.info('Daily data is not available in this response. Select a shorter date range (for example the last 90 days) and fetch that period to see daily points. Weekly or monthly points are never converted into fake daily observations.')
+        if resolution == 'Monthly':
+            plot_frame, xcol = monthly, 'month'
+            date_format = '%b %Y'
+        else:
+            plot_frame, xcol = native, 'date'
+            date_format = '%d %b %Y'
+            st.caption('Native Google Trends observation intervals, calibrated within the selected country and period. ' + ('Dates are UTC days.' if resolution == 'Daily' else 'Dates identify the start of each weekly bucket, not a single day’s interest.'))
+        if plot_frame.notna().any().any():
+            fig = px.line(plot_frame.reset_index(), x=xcol, y=list(INDUSTRIES),
+                          labels={'value':'Relative interest (0–100)', 'variable':'Industry', xcol:'Date' if xcol=='date' else 'Month'},
+                          title=f'{COUNTRIES[geo]} — {resolution.lower()} search interest')
+            fig.update_xaxes(hoverformat=date_format, tickformat=date_format)
+            fig.update_traces(connectgaps=False)
+            st.plotly_chart(fig, use_container_width=True)
+        if resolution != 'Monthly':
+            csv_download(f'Download {resolution.lower()} industry scores', plot_frame.reset_index(), f'{geo}_{resolution.lower()}_scores.csv', 'native_scores')
+            if advanced:
+                for label, key in [('Lower', 'industry_native_lower'), ('Upper', 'industry_native_upper')]:
+                    csv_download(f'Download {resolution.lower()} {label.lower()} rounding bounds', quality[key].reset_index(), f'{geo}_{resolution.lower()}_{label.lower()}_bounds.csv', key)
+        st.caption('The rankings and summary below remain monthly, regardless of chart resolution.')
         if not completed.empty:
             summary = pd.DataFrame({'industry':valid_monthly.columns, 'mean_interest':valid_monthly.mean().values, 'monthly_std':valid_monthly.std().values, 'months_ranked_first': [int((completed.top_1 == k).sum()) for k in valid_monthly.columns]})
             summary = summary.sort_values('mean_interest', ascending=False)
@@ -99,14 +152,17 @@ with hist_tab:
         if (ranks.status != 'complete').any():
             st.warning('Partial or insufficient months are labeled in the export. A partial month is excluded from annual summaries.')
         with st.expander('Detailed subcategory trends (40 keyword baskets)'):
-            group_monthly = quality.get('group_monthly')
-            if group_monthly is not None:
+            group_view = quality.get('group_monthly' if resolution == 'Monthly' else 'group_native')
+            if group_view is not None:
                 industry = st.selectbox('Industry to explore', list(INDUSTRIES), key='detail_industry')
-                details = group_monthly[INDUSTRY_GROUPS[industry]].rename(columns=lambda c: c.split(' / ', 1)[1])
+                details = group_view[INDUSTRY_GROUPS[industry]].rename(columns=lambda c: c.split(' / ', 1)[1])
                 st.caption('Subcategory scores share a separate 0–100 scale across all 40 baskets within the selected country and period.')
-                st.plotly_chart(px.line(details.reset_index(), x='month', y=list(details.columns), labels={'value':'Relative search interest','variable':'Subcategory'}), use_container_width=True)
+                detail_fig = px.line(details.reset_index(), x=xcol, y=list(details.columns), labels={'value':'Relative search interest','variable':'Subcategory'})
+                detail_fig.update_xaxes(hoverformat=date_format, tickformat=date_format)
+                detail_fig.update_traces(connectgaps=False)
+                st.plotly_chart(detail_fig, use_container_width=True)
                 st.dataframe(details.reset_index(), hide_index=True, use_container_width=True)
-                csv_download('Export all 40 subcategory scores', group_monthly.reset_index(), f'{geo}_subcategory_scores.csv', 'group_export')
+                csv_download(f'Export all 40 {resolution.lower()} subcategory scores', group_view.reset_index(), f'{geo}_{resolution.lower()}_subcategory_scores.csv', 'group_export')
         st.subheader('Top ten by month')
         st.dataframe(ranks, hide_index=True, use_container_width=True)
         csv_download('Download monthly rankings', ranks, f'{geo}_monthly_top10.csv', 'rank_one')
@@ -137,10 +193,13 @@ with live_tab:
         key = (geo, hours)
         clicked = st.button('Load / refresh live trends', type='primary')
         if clicked or auto:
+            pool = new_key_pool()
             try:
-                st.session_state.live_data[key] = live(geo, hours, refresh=refresh if clicked else False)
+                with use_key_pool(pool):
+                    st.session_state.live_data[key] = live(geo, hours, refresh=refresh if clicked else False)
             except TrendsError as exc:
                 st.error(str(exc))
+            show_key_result(pool)
         if key not in st.session_state.live_data:
             st.info('Load trending searches for the selected country.')
             return
@@ -168,6 +227,7 @@ with method_tab:
     st.markdown('''- Original G-TAB mode uses the installed EPFL gtab 0.8 package to construct an anchor bank and run its binary-search calibration. Our SerpApi transport and scope-specific candidate selection are adaptations. The fast method's initial 13 batches seed the candidate popularity order. Up to 24 candidates are selected from the 40 measured baskets. A completed bank and each successful calibration are saved locally for the exact scope; reuse preserves the original data snapshot until force refresh. First-time builds still require multiple requests. See Robert West, Calibration of Google Trends Time Series (CIKM 2020): https://arxiv.org/abs/2007.13861.
 - In fast mode, forty keyword baskets (four per industry, eight terms per basket) are fetched in 13 requests, repeating Dining and Clothing as anchors.
 - In fast mode, each subsequent batch is rescaled against the first using the median ratio of shared scores at least 5 in both batches, then the four aligned baskets for each industry are averaged equally. The ten composite series are rescaled together to a within-country maximum of 100. Overlapping searches may be represented in more than one basket, so the result is a composite index, not unique search volume. Alignment is approximate because Google Trends is sampled and rounded.
+- The chart can display the original daily or weekly observation cadence when returned by Google Trends, without synthesizing daily points from weekly data. Monthly rankings remain unchanged.
 - Daily/weekly intervals are allocated to calendar months by covered days; monthly intervals are kept. Gaps are not silently filled. In fast mode, <1 is approximated as 0.5. In G-TAB mode, <1 is passed as integer zero with its upper rounding bound widened. Neither is an exact observation.
 - Top ten uses descending unrounded score; ties are flagged and resolved by configured order. Months missing any industry or all-zero months are not ranked. Current/edge months are marked partial.
 - Scores measure selected search terms, not all activity in an industry. Averages do not prove stable demand, spending, or sponsorship willingness. Country indices are independently normalized.

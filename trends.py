@@ -1,16 +1,16 @@
 """SerpApi client, persistent cache and historical ranking computation."""
+from contextlib import closing
 import hashlib
 import json
-import os
 import sqlite3
 import time
 from datetime import date, datetime, timezone
 from pathlib import Path
-from urllib.parse import quote
 
 import pandas as pd
 import requests
 from dotenv import load_dotenv
+from serpapi_keys import current_pool, quota_exhausted
 from config import COUNTRIES, INDUSTRIES, BATCHES, ANCHORS, START, END, QUERY_GROUPS, INDUSTRY_GROUPS
 
 ROOT = Path(__file__).resolve().parent
@@ -25,34 +25,49 @@ class TrendsError(Exception):
 def request_data(params, ttl, refresh=False, before_http=None):
     """Cache successful responses only, never store the API key."""
     key = hashlib.sha256(json.dumps(params, sort_keys=True).encode()).hexdigest()
-    with sqlite3.connect(DB) as conn:
+    with closing(sqlite3.connect(DB)) as conn, conn:
         conn.execute('CREATE TABLE IF NOT EXISTS cache (key TEXT PRIMARY KEY, fetched REAL, body TEXT)')
         row = conn.execute('SELECT fetched, body FROM cache WHERE key=?', (key,)).fetchone()
     if row and not refresh and time.time() - row[0] < ttl:
         return json.loads(row[1]), datetime.fromtimestamp(row[0], timezone.utc).isoformat()
-    api_key = os.getenv('SERPAPI_API_KEY', '').strip()
-    if not api_key:
-        raise TrendsError('Set SERPAPI_API_KEY in the .env file first.')
-    if before_http is not None:
-        before_http()
-    try:
-        response = requests.get(URL, params={**params, 'api_key': api_key, 'no_cache': 'true' if refresh else 'false'}, timeout=(10, 120))
-    except requests.RequestException as exc:
-        raise TrendsError(f'SerpApi connection error: {type(exc).__name__}') from None
-    try:
-        data = response.json()
-    except ValueError:
-        raise TrendsError(f'SerpApi returned invalid JSON (HTTP {response.status_code}).') from None
-    if not response.ok or data.get('error'):
-        # API errors can contain request URLs: avoid leaking the secret.
-        detail = str(data.get('error', '')).replace(api_key, '[redacted]').replace(quote(api_key), '[redacted]')
-        raise TrendsError(f'SerpApi HTTP {response.status_code}: {detail or "Request failed"}')
+    pool = current_pool()
+    if not pool.slots:
+        raise TrendsError('Configure a SerpApi key in the sidebar or .env first.')
+    while True:
+        slot = pool.current()
+        if slot is None:
+            raise TrendsError('No usable SerpApi keys remain for this run. Check API key settings and account status.')
+        label, api_key = slot
+        # Count EVERY attempted HTTP request, including failed credentials.
+        if before_http is not None:
+            before_http()
+        try:
+            response = requests.get(URL, params={**params, 'api_key': api_key, 'no_cache': 'true' if refresh else 'false'}, timeout=(10, 120), allow_redirects=False)
+        except requests.RequestException as exc:
+            raise TrendsError(f'SerpApi connection error: {type(exc).__name__}') from None
+        if response.status_code == 401:
+            pool.reject('invalid or revoked API key (HTTP 401)')
+            continue
+        try:
+            data = response.json()
+        except ValueError:
+            raise TrendsError(f'SerpApi returned invalid JSON (HTTP {response.status_code}).') from None
+        if response.status_code == 429:
+            if pool.allow_quota_failover and quota_exhausted(data):
+                pool.reject('account search quota exhausted (HTTP 429)')
+                continue
+            raise TrendsError('SerpApi HTTP 429: rate limit or search quota reached. Check your account and respect any retry interval. No automatic rotation for hourly rate limits.')
+        if not 200 <= response.status_code < 300 or not isinstance(data, dict) or data.get('error'):
+            # Do not echo arbitrary server text or URLs that could contain credentials.
+            raise TrendsError(f'SerpApi HTTP {response.status_code}: request failed. Check parameters or account status in SerpApi.')
+        break
     # Retain only public payload fields, not metadata URLs that may contain credentials.
     data = {k: data[k] for k in ('interest_over_time', 'trending_searches') if k in data}
     if not data:
         raise TrendsError('No trend results returned for these parameters.')
+    pool.success()
     now = time.time()
-    with sqlite3.connect(DB) as conn:
+    with closing(sqlite3.connect(DB)) as conn, conn:
         conn.execute('INSERT OR REPLACE INTO cache VALUES (?,?,?)', (key, now, json.dumps(data, ensure_ascii=False)))
     return data, datetime.fromtimestamp(now, timezone.utc).isoformat()
 
@@ -179,7 +194,10 @@ def historical(geo, start=START, end=END, refresh=False):
         frames.append(parse_timeseries(payload, names))
         fetched.append(stamp)
     series, quality = align_batches(*frames)
-    group_monthly = to_monthly(quality.pop('group_scores'), start, end)
+    group_native = quality.pop('group_scores').rename_axis('date')
+    quality['group_native'] = group_native
+    quality['industry_native'] = series.rename_axis('date')
+    group_monthly = to_monthly(group_native, start, end)
     group_monthly.index.name = 'month'
     quality['group_monthly'] = group_monthly
     monthly = to_monthly(series, start, end)
