@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pandas as pd
 import requests
+import cloud_storage as cloud
 from dotenv import load_dotenv
 from serpapi_keys import current_pool, quota_exhausted
 from config import COUNTRIES, INDUSTRIES, BATCHES, ANCHORS, START, END, QUERY_GROUPS, INDUSTRY_GROUPS
@@ -28,6 +29,17 @@ def request_data(params, ttl, refresh=False, before_http=None):
     with closing(sqlite3.connect(DB)) as conn, conn:
         conn.execute('CREATE TABLE IF NOT EXISTS cache (key TEXT PRIMARY KEY, fetched REAL, body TEXT)')
         row = conn.execute('SELECT fetched, body FROM cache WHERE key=?', (key,)).fetchone()
+    try:
+        use_cloud = cloud.configured()
+        if use_cloud:
+            remote = cloud.cache_get(key)
+            if remote is not None and (row is None or remote[0] >= row[0]):
+                row = (remote[0], json.dumps(remote[1], ensure_ascii=False))
+            elif row is not None:
+                # Migrate a newer local record, including recovery after an upload failure.
+                cloud.cache_put(key, row[0], json.loads(row[1]))
+    except cloud.CloudStorageError as exc:
+        raise TrendsError(str(exc)) from None
     if row and not refresh and time.time() - row[0] < ttl:
         return json.loads(row[1]), datetime.fromtimestamp(row[0], timezone.utc).isoformat()
     pool = current_pool()
@@ -69,6 +81,11 @@ def request_data(params, ttl, refresh=False, before_http=None):
     now = time.time()
     with closing(sqlite3.connect(DB)) as conn, conn:
         conn.execute('INSERT OR REPLACE INTO cache VALUES (?,?,?)', (key, now, json.dumps(data, ensure_ascii=False)))
+    if use_cloud:
+        try:
+            cloud.cache_put(key, now, data)
+        except cloud.CloudStorageError as exc:
+            raise TrendsError(str(exc) + ' Paid API response retained locally; retry with cache enabled.') from None
     return data, datetime.fromtimestamp(now, timezone.utc).isoformat()
 
 

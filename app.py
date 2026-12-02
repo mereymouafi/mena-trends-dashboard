@@ -1,4 +1,6 @@
 from datetime import date, datetime, timezone, timedelta
+import os
+import cloud_storage as cloud
 import pandas as pd
 import plotly.express as px
 import streamlit as st
@@ -8,6 +10,15 @@ from gtab_engine import historical_gtab
 from serpapi_keys import configured_pool, save_primary_key, use_key_pool
 
 st.set_page_config(page_title='MENA Trends Intelligence', page_icon='📊', layout='wide')
+# Streamlit may load secrets lazily. Copy only the expected server-side settings.
+try:
+    for name in ('SUPABASE_URL', 'SUPABASE_SECRET_KEY', 'MENA_CLOUD_DEPLOYMENT', 'SERPAPI_API_KEY',
+                 'SERPAPI_API_KEY_FALLBACK_1', 'SERPAPI_API_KEY_FALLBACK_2', 'SERPAPI_API_KEY_FALLBACK_3',
+                 'SERPAPI_ALLOW_QUOTA_FAILOVER'):
+        if name in st.secrets:
+            os.environ[name] = str(st.secrets[name])
+except FileNotFoundError:
+    pass
 st.title('MENA Trends Intelligence')
 st.caption('Google Trends via SerpApi · Historical industry research and near-real-time search trends')
 if 'history' not in st.session_state:
@@ -28,18 +39,22 @@ def show_key_result(pool):
 
 
 with st.sidebar:
-    with st.expander('SerpApi API key'):
-        with st.form('serpapi_primary_key_settings', clear_on_submit=True):
-            entered = st.text_input('API key', type='password', placeholder='Enter your SerpApi key')
-            submitted = st.form_submit_button('Save API key')
-            if submitted:
-                try:
-                    save_primary_key(entered)
-                except (ValueError, RuntimeError) as exc:
-                    st.error(str(exc))
-                else:
-                    st.success('Primary API key saved. New requests will use it.')
-        st.caption('Updates the local .env file. For private, local use only. The saved key is not displayed.')
+    if cloud.cloud_deployment():
+        with st.expander('SerpApi API key'):
+            st.caption('Hosted app: change API keys in Streamlit Manage app → Settings → Secrets.')
+    else:
+        with st.expander('SerpApi API key'):
+            with st.form('serpapi_primary_key_settings', clear_on_submit=True):
+                entered = st.text_input('API key', type='password', placeholder='Enter your SerpApi key')
+                submitted = st.form_submit_button('Save API key')
+                if submitted:
+                    try:
+                        save_primary_key(entered)
+                    except (ValueError, RuntimeError) as exc:
+                        st.error(str(exc))
+                    else:
+                        st.success('Primary API key saved. New requests will use it.')
+            st.caption('Updates the local .env file. For private, local use only. The saved key is not displayed.')
     st.header('Research controls')
     geo = st.selectbox('Country', list(COUNTRIES), format_func=COUNTRIES.get)
     latest = min(END, datetime.now(timezone.utc).date() - timedelta(days=1))

@@ -5,7 +5,8 @@ https://github.com/epfl-dlab/GoogleTrendsAnchorBank
 import hashlib
 import shutil
 import uuid
-from gtab_store import digest, atomic_bytes, save_json, read_json
+from gtab_store import digest, atomic_bytes, save_json, read_json, exists
+from cloud_storage import CloudStorageError
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import RLock
@@ -128,7 +129,7 @@ def scope_snapshot(geo, start, end, refresh):
                     'threshold': 10, 'search': 'web', 'hl': 'en', 'tz': 0})
     folder = ROOT / f'{geo}_{start}_{end}_{scope[:16]}'
     pointer = folder / 'active.json'
-    if refresh or not pointer.exists():
+    if refresh or not exists(pointer):
         # A refresh starts a new generation, without destroying an older completed snapshot.
         generation = uuid.uuid4().hex
         snapshot = folder / generation
@@ -153,7 +154,7 @@ def save_checkpoint(path, frame, stamp, bank_hash):
 
 
 def load_checkpoint(path, bank_hash):
-    if not path.exists():
+    if not exists(path):
         return None, None
     record = read_json(path)
     if record['bank_hash'] != bank_hash:
@@ -183,7 +184,7 @@ def historical_gtab(geo, start=START, end=END, refresh=False, max_requests=150, 
             budget = RequestBudget(max_requests, force_fresh, snapshot=snapshot)
             manifest = snapshot / 'bank.json'
             bank_file = snapshot / 'anchorbank.tsv'
-            reused_bank = manifest.exists() and bank_file.exists()
+            reused_bank = exists(manifest) and exists(bank_file)
             if reused_bank:
                 meta = read_json(manifest)
                 if hashlib.sha256(bank_file.read_bytes()).hexdigest() != meta['sha256']:
@@ -245,7 +246,7 @@ def historical_gtab(geo, start=START, end=END, refresh=False, max_requests=150, 
                     log = getattr(engine,'_log_con',None)
                     if log is not None and not log.closed:
                         log.close()
-    except AdapterError as exc:
+    except (AdapterError, CloudStorageError) as exc:
         raise TrendsError(str(exc)) from None
     except TrendsError:
         raise
