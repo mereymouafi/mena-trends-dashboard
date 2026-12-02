@@ -1,6 +1,6 @@
 """SerpApi transport for the unmodified EPFL gtab 0.8 package."""
 import pandas as pd
-from gtab_store import digest, save_json, read_json
+from gtab_store import digest, save_json, read_json, exists
 from trends import request_data, TrendsError
 
 
@@ -27,7 +27,7 @@ class RequestBudget:
         key = tuple(sorted(params.items()))
         if key not in self.memo:
             path = self.snapshot / 'responses' / (digest(params) + '.json') if self.snapshot is not None else None
-            if path is not None and path.exists():
+            if path is not None and exists(path):
                 saved = read_json(path)
                 payload, stamp = saved['payload'], saved['stamp']
                 self.cache_hits += 1
