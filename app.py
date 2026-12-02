@@ -61,8 +61,8 @@ with st.sidebar:
     start = st.date_input('Start date', START, min_value=MIN_DATE, max_value=latest)
     end = st.date_input('End date', latest, min_value=MIN_DATE, max_value=latest)
     refresh = st.checkbox('Force fresh API request (uses quota)', False)
-    method = st.radio('Historical calibration', ['Original G-TAB', 'Fast (fixed anchors)'], index=1)
-    advanced = method == 'Original G-TAB'
+    method = 'Fast (fixed anchors)'
+    advanced = False
     budget = st.number_input('Maximum new HTTP requests per run', min_value=1, max_value=500, value=150, step=10) if advanced else 0
     if advanced:
         st.warning('First G-TAB run can be expensive. Saved banks and completed calibrations are reused for identical country, dates and keyword settings, even after restart. Leave force refresh off to resume. A forced refresh starts a new snapshot.')
