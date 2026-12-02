@@ -22,7 +22,7 @@ class TrendsError(Exception):
     pass
 
 
-def request_data(params, ttl, refresh=False):
+def request_data(params, ttl, refresh=False, before_http=None):
     """Cache successful responses only, never store the API key."""
     key = hashlib.sha256(json.dumps(params, sort_keys=True).encode()).hexdigest()
     with sqlite3.connect(DB) as conn:
@@ -33,10 +33,12 @@ def request_data(params, ttl, refresh=False):
     api_key = os.getenv('SERPAPI_API_KEY', '').strip()
     if not api_key:
         raise TrendsError('Set SERPAPI_API_KEY in the .env file first.')
+    if before_http is not None:
+        before_http()
     try:
-        response = requests.get(URL, params={**params, 'api_key': api_key, 'no_cache': 'true' if refresh else 'false'}, timeout=(10, 60))
-    except requests.RequestException:
-        raise TrendsError('Could not reach SerpApi. Check your internet connection.') from None
+        response = requests.get(URL, params={**params, 'api_key': api_key, 'no_cache': 'true' if refresh else 'false'}, timeout=(10, 120))
+    except requests.RequestException as exc:
+        raise TrendsError(f'SerpApi connection error: {type(exc).__name__}') from None
     try:
         data = response.json()
     except ValueError:
