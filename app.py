@@ -2,7 +2,7 @@ from datetime import date, datetime, timezone, timedelta
 import pandas as pd
 import plotly.express as px
 import streamlit as st
-from config import COUNTRIES, INDUSTRIES, START, END
+from config import COUNTRIES, INDUSTRIES, START, END, MIN_DATE, BATCHES, QUERY_GROUPS, INDUSTRY_GROUPS
 from trends import historical, live, TrendsError
 
 st.set_page_config(page_title='MENA Trends Intelligence', page_icon='📊', layout='wide')
@@ -20,10 +20,10 @@ with st.sidebar:
     st.header('Research controls')
     geo = st.selectbox('Country', list(COUNTRIES), format_func=COUNTRIES.get)
     latest = min(END, datetime.now(timezone.utc).date() - timedelta(days=1))
-    start = st.date_input('Start date', START, min_value=START, max_value=latest)
-    end = st.date_input('End date', latest, min_value=START, max_value=latest)
+    start = st.date_input('Start date', START, min_value=MIN_DATE, max_value=latest)
+    end = st.date_input('End date', latest, min_value=MIN_DATE, max_value=latest)
     refresh = st.checkbox('Force fresh API request (uses quota)', False)
-    st.info('Historical: 3 requests per country. Live: 1 per country/window. Local cache: 7 days / 10 minutes respectively.')
+    st.info(f'Historical: {len(BATCHES)} requests per country ({10*len(BATCHES)} for all 10). Live: 1 per country/window. Local cache: 7 days / 10 minutes respectively.')
     st.caption('Dates use UTC. Historical data is capped at yesterday; the current month is provisional.')
 
 hist_tab, live_tab, method_tab = st.tabs(['Historical research', 'Trending now', 'Methodology'])
@@ -68,6 +68,15 @@ with hist_tab:
             st.dataframe(summary.round(2), hide_index=True, use_container_width=True)
         if (ranks.status != 'complete').any():
             st.warning('Partial or insufficient months are labeled in the export. A partial month is excluded from annual summaries.')
+        with st.expander('Detailed subcategory trends (40 keyword baskets)'):
+            group_monthly = quality.get('group_monthly')
+            if group_monthly is not None:
+                industry = st.selectbox('Industry to explore', list(INDUSTRIES), key='detail_industry')
+                details = group_monthly[INDUSTRY_GROUPS[industry]].rename(columns=lambda c: c.split(' / ', 1)[1])
+                st.caption('Subcategory scores share a separate 0–100 scale across all 40 baskets within the selected country and period.')
+                st.plotly_chart(px.line(details.reset_index(), x='month', y=list(details.columns), labels={'value':'Relative search interest','variable':'Subcategory'}), use_container_width=True)
+                st.dataframe(details.reset_index(), hide_index=True, use_container_width=True)
+                csv_download('Export all 40 subcategory scores', group_monthly.reset_index(), f'{geo}_subcategory_scores.csv', 'group_export')
         st.subheader('Top ten by month')
         st.dataframe(ranks, hide_index=True, use_container_width=True)
         csv_download('Download monthly rankings', ranks, f'{geo}_monthly_top10.csv', 'rank_one')
@@ -125,9 +134,9 @@ with live_tab:
 with method_tab:
     st.subheader('Source and methodology')
     st.markdown('Historical source: [SerpApi Interest Over Time](https://serpapi.com/google-trends-interest-over-time). Live source: [SerpApi Trending Now](https://serpapi.com/google-trends-trending-now). Both retrieve Google Trends data.')
-    st.dataframe(pd.DataFrame(list(INDUSTRIES.items()), columns=['Industry','Search-term basket (OR)']), hide_index=True, use_container_width=True)
-    st.markdown('''- Ten keyword baskets are split into three groups (5, 5, 4), with Food & Beverages and Fashion & Apparel repeated as anchors.
-- Each subsequent batch is rescaled against the first using the median ratio of shared scores at least 5 in both batches, then all ten series are rescaled together to a within-country maximum of 100. Alignment is approximate because Google Trends is sampled and rounded.
+    st.dataframe(pd.DataFrame(list(QUERY_GROUPS.items()), columns=['Industry / Subcategory','Search-term basket (OR)']), hide_index=True, use_container_width=True)
+    st.markdown('''- Forty keyword baskets (four per industry, eight terms per basket) are fetched in 13 requests, repeating Dining and Clothing as anchors.
+- Each subsequent batch is rescaled against the first using the median ratio of shared scores at least 5 in both batches, then the four aligned baskets for each industry are averaged equally. The ten composite series are rescaled together to a within-country maximum of 100. Overlapping searches may be represented in more than one basket, so the result is a composite index, not unique search volume. Alignment is approximate because Google Trends is sampled and rounded.
 - Daily/weekly intervals are allocated to calendar months by covered days; monthly intervals are kept. Gaps are not silently filled. A value displayed as <1 is approximated as 0.5.
 - Top ten uses descending unrounded score; ties are flagged and resolved by configured order. Months missing any industry or all-zero months are not ranked. Current/edge months are marked partial.
 - Scores measure selected search terms, not all activity in an industry. Averages do not prove stable demand, spending, or sponsorship willingness. Country indices are independently normalized.

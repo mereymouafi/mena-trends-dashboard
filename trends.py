@@ -11,7 +11,7 @@ from urllib.parse import quote
 import pandas as pd
 import requests
 from dotenv import load_dotenv
-from config import COUNTRIES, INDUSTRIES, BATCHES, ANCHORS, START, END
+from config import COUNTRIES, INDUSTRIES, BATCHES, ANCHORS, START, END, QUERY_GROUPS, INDUSTRY_GROUPS
 
 ROOT = Path(__file__).resolve().parent
 load_dotenv(ROOT / '.env')
@@ -57,7 +57,7 @@ def request_data(params, ttl, refresh=False):
 
 def parse_timeseries(payload, names):
     records = []
-    query_names = {INDUSTRIES[n]: n for n in names}
+    query_names = {QUERY_GROUPS[n]: n for n in names}
     for point in payload.get('interest_over_time', {}).get('timeline_data', []):
         ts = pd.to_datetime(point.get('timestamp'), unit='s', utc=True, errors='coerce') if isinstance(point.get('timestamp'), (int,float)) else pd.to_datetime(pd.to_numeric(point.get('timestamp'), errors='coerce'), unit='s', utc=True, errors='coerce')
         if pd.isna(ts):
@@ -102,13 +102,20 @@ def align_batches(first, *others):
         diagnostics.append({'scale_factor': factor, 'anchor_pairs': len(r), 'relative_median_deviation': spread})
         parts.append(batch.drop(columns=ANCHORS) * factor)
     combined = pd.concat(parts, axis=1)
-    if combined.columns.has_duplicates or set(combined.columns) != set(INDUSTRIES):
-        raise TrendsError('Aligned batches do not contain exactly the configured industries.')
-    combined = combined[list(INDUSTRIES)]
+    if combined.columns.has_duplicates or set(combined.columns) != set(QUERY_GROUPS):
+        raise TrendsError('Aligned batches do not contain exactly the configured keyword groups.')
+    combined = combined[list(QUERY_GROUPS)]
     peak = combined.max().max()
     if pd.isna(peak) or peak <= 0:
         raise TrendsError('All historical scores are zero or unavailable.')
-    return combined * (100 / peak), {
+    # Align all 40 baskets first. Equal-weight means form a composite, not a union of searches.
+    group_scores = combined * (100 / peak)
+    industry_scores = pd.DataFrame({industry: group_scores[groups].mean(axis=1, skipna=False) for industry, groups in INDUSTRY_GROUPS.items()})
+    industry_peak = industry_scores.max().max()
+    if pd.isna(industry_peak) or industry_peak <= 0:
+        raise TrendsError('No usable composite industry scores.')
+    return industry_scores * (100 / industry_peak), {
+        'group_scores': group_scores,
         'batch_diagnostics': diagnostics,
         'anchor_pairs': sum(d['anchor_pairs'] for d in diagnostics),
         'relative_median_deviation': max((d['relative_median_deviation'] for d in diagnostics), default=0),
@@ -166,10 +173,13 @@ def historical(geo, start=START, end=END, refresh=False):
         raise TrendsError('Select a valid historical period ending no later than yesterday UTC.')
     frames, fetched = [], []
     for names in BATCHES:
-        payload, stamp = request_data({'engine':'google_trends', 'data_type':'TIMESERIES', 'geo':geo, 'date':f'{start} {end}', 'q':','.join(INDUSTRIES[n] for n in names), 'hl':'en', 'tz':0}, 7*86400, refresh)
+        payload, stamp = request_data({'engine':'google_trends', 'data_type':'TIMESERIES', 'geo':geo, 'date':f'{start} {end}', 'q':','.join(QUERY_GROUPS[n] for n in names), 'hl':'en', 'tz':0}, 7*86400, refresh)
         frames.append(parse_timeseries(payload, names))
         fetched.append(stamp)
     series, quality = align_batches(*frames)
+    group_monthly = to_monthly(quality.pop('group_scores'), start, end)
+    group_monthly.index.name = 'month'
+    quality['group_monthly'] = group_monthly
     monthly = to_monthly(series, start, end)
     ranks = rank_months(monthly, geo, start, end)
     monthly.index.name = 'month'
