@@ -1,0 +1,185 @@
+"""SerpApi client, persistent cache and historical ranking computation."""
+import hashlib
+import json
+import os
+import sqlite3
+import time
+from datetime import date, datetime, timezone
+from pathlib import Path
+from urllib.parse import quote
+
+import pandas as pd
+import requests
+from dotenv import load_dotenv
+from config import COUNTRIES, INDUSTRIES, BATCHES, ANCHORS, START, END
+
+ROOT = Path(__file__).resolve().parent
+load_dotenv(ROOT / '.env')
+DB = ROOT / 'trends_cache.sqlite3'
+URL = 'https://serpapi.com/search.json'
+
+class TrendsError(Exception):
+    pass
+
+
+def request_data(params, ttl, refresh=False):
+    """Cache successful responses only, never store the API key."""
+    key = hashlib.sha256(json.dumps(params, sort_keys=True).encode()).hexdigest()
+    with sqlite3.connect(DB) as conn:
+        conn.execute('CREATE TABLE IF NOT EXISTS cache (key TEXT PRIMARY KEY, fetched REAL, body TEXT)')
+        row = conn.execute('SELECT fetched, body FROM cache WHERE key=?', (key,)).fetchone()
+    if row and not refresh and time.time() - row[0] < ttl:
+        return json.loads(row[1]), datetime.fromtimestamp(row[0], timezone.utc).isoformat()
+    api_key = os.getenv('SERPAPI_API_KEY', '').strip()
+    if not api_key:
+        raise TrendsError('Set SERPAPI_API_KEY in the .env file first.')
+    try:
+        response = requests.get(URL, params={**params, 'api_key': api_key, 'no_cache': 'true' if refresh else 'false'}, timeout=(10, 60))
+    except requests.RequestException:
+        raise TrendsError('Could not reach SerpApi. Check your internet connection.') from None
+    try:
+        data = response.json()
+    except ValueError:
+        raise TrendsError(f'SerpApi returned invalid JSON (HTTP {response.status_code}).') from None
+    if not response.ok or data.get('error'):
+        # API errors can contain request URLs: avoid leaking the secret.
+        detail = str(data.get('error', '')).replace(api_key, '[redacted]').replace(quote(api_key), '[redacted]')
+        raise TrendsError(f'SerpApi HTTP {response.status_code}: {detail or "Request failed"}')
+    # Retain only public payload fields, not metadata URLs that may contain credentials.
+    data = {k: data[k] for k in ('interest_over_time', 'trending_searches') if k in data}
+    if not data:
+        raise TrendsError('No trend results returned for these parameters.')
+    now = time.time()
+    with sqlite3.connect(DB) as conn:
+        conn.execute('INSERT OR REPLACE INTO cache VALUES (?,?,?)', (key, now, json.dumps(data, ensure_ascii=False)))
+    return data, datetime.fromtimestamp(now, timezone.utc).isoformat()
+
+
+def parse_timeseries(payload, names):
+    records = []
+    query_names = {INDUSTRIES[n]: n for n in names}
+    for point in payload.get('interest_over_time', {}).get('timeline_data', []):
+        ts = pd.to_datetime(point.get('timestamp'), unit='s', utc=True, errors='coerce') if isinstance(point.get('timestamp'), (int,float)) else pd.to_datetime(pd.to_numeric(point.get('timestamp'), errors='coerce'), unit='s', utc=True, errors='coerce')
+        if pd.isna(ts):
+            continue
+        row = {'date': ts.tz_convert(None).normalize()}
+        for value in point.get('values', []):
+            idx = value.get('query_index')
+            name = names[idx] if isinstance(idx, int) and 0 <= idx < len(names) else query_names.get(value.get('query'))
+            if not name:
+                continue
+            raw = str(value.get('value', ''))
+            if raw.strip() == '<1':
+                row[name] = 0.5  # midpoint approximation, not an observed exact value
+            else:
+                row[name] = pd.to_numeric(value.get('extracted_value', value.get('value')), errors='coerce')
+        records.append(row)
+    if not records:
+        raise TrendsError('No historical timeline returned.')
+    frame = pd.DataFrame(records).set_index('date').sort_index()
+    if frame.index.has_duplicates or any(n not in frame for n in names):
+        raise TrendsError('Unexpected timeline schema: duplicate dates or missing industries.')
+    return frame[names].astype(float)
+
+
+def align_batches(first, *others):
+    """Calibrate each batch against the first using shared anchor observations."""
+    parts = [first]
+    diagnostics = []
+    for batch in others:
+        if not first.index.equals(batch.index):
+            raise TrendsError('Historical batches returned different dates; cannot safely align.')
+        ratios = []
+        for anchor in ANCHORS:
+            a, b = first[anchor], batch[anchor]
+            mask = (a >= 5) & (b >= 5)
+            ratios.extend((a[mask] / b[mask]).tolist())
+        if len(ratios) < 6:
+            raise TrendsError('Too little shared anchor data to compare batches reliably.')
+        r = pd.Series(ratios)
+        factor = float(r.median())
+        spread = float((r - factor).abs().median() / factor)
+        diagnostics.append({'scale_factor': factor, 'anchor_pairs': len(r), 'relative_median_deviation': spread})
+        parts.append(batch.drop(columns=ANCHORS) * factor)
+    combined = pd.concat(parts, axis=1)
+    if combined.columns.has_duplicates or set(combined.columns) != set(INDUSTRIES):
+        raise TrendsError('Aligned batches do not contain exactly the configured industries.')
+    combined = combined[list(INDUSTRIES)]
+    peak = combined.max().max()
+    if pd.isna(peak) or peak <= 0:
+        raise TrendsError('All historical scores are zero or unavailable.')
+    return combined * (100 / peak), {
+        'batch_diagnostics': diagnostics,
+        'anchor_pairs': sum(d['anchor_pairs'] for d in diagnostics),
+        'relative_median_deviation': max((d['relative_median_deviation'] for d in diagnostics), default=0),
+    }
+
+
+def to_monthly(series, start, end):
+    """Day-weight weekly buckets across calendar months; preserve monthly buckets."""
+    start, end = pd.Timestamp(start), pd.Timestamp(end)
+    index = series.index
+    if len(index) < 2:
+        raise TrendsError('Insufficient timeline observations.')
+    cadence = int(pd.Series(index).diff().dropna().dt.days.median())
+    if cadence not in (1, 7) and not 27 <= cadence <= 32:
+        raise TrendsError(f'Unexpected timeline cadence: {cadence} days.')
+    chunks = []
+    for i, ts in enumerate(index):
+        natural_end = ts + (pd.DateOffset(months=1) if cadence >= 27 else pd.Timedelta(days=cadence))
+        boundary = min(natural_end, index[i+1]) if i+1 < len(index) else natural_end
+        lo, hi = max(ts, start), min(boundary - pd.Timedelta(days=1), end)
+        if lo > hi:
+            continue
+        dates = pd.date_range(lo, hi, freq='D')
+        chunks.append(pd.DataFrame([series.iloc[i].to_dict()] * len(dates), index=dates))
+    if not chunks:
+        raise TrendsError('No observations in requested date range.')
+    daily = pd.concat(chunks).sort_index().reindex(pd.date_range(start, end, freq='D'))
+    monthly = daily.resample('MS').mean()
+    coverage = daily.notna().resample('MS').sum()
+    expected = pd.Series(1, index=daily.index).resample('MS').sum()
+    # Do not rank months with missing data for any industry. Zero is a reported low score.
+    monthly = monthly.where(coverage.eq(expected, axis=0))
+    return monthly
+
+
+def rank_months(monthly, geo, start, end):
+    rows = []
+    for month, values in monthly.iterrows():
+        partial = month < pd.Timestamp(start) or month + pd.offsets.MonthEnd(0) > pd.Timestamp(end)
+        valid = values.notna().all() and values.max() > 0
+        row = {'country': COUNTRIES[geo], 'geo': geo, 'month': month.strftime('%Y-%m'), 'status': ('partial' if partial else 'complete') if valid else 'insufficient data'}
+        ranked = values.sort_values(ascending=False, kind='stable') if valid else pd.Series(dtype=float)
+        # Round only for presentation; flag identical raw scores and report ordering convention.
+        row['tied_scores'] = bool(ranked.duplicated().any()) if valid else False
+        for i in range(len(INDUSTRIES)):
+            row[f'top_{i+1}'] = ranked.index[i] if i < len(ranked) else None
+            row[f'score_{i+1}'] = round(float(ranked.iloc[i]), 3) if i < len(ranked) else None
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def historical(geo, start=START, end=END, refresh=False):
+    end = min(end, datetime.now(timezone.utc).date() - pd.Timedelta(days=1).to_pytimedelta())
+    if start >= end:
+        raise TrendsError('Select a valid historical period ending no later than yesterday UTC.')
+    frames, fetched = [], []
+    for names in BATCHES:
+        payload, stamp = request_data({'engine':'google_trends', 'data_type':'TIMESERIES', 'geo':geo, 'date':f'{start} {end}', 'q':','.join(INDUSTRIES[n] for n in names), 'hl':'en', 'tz':0}, 7*86400, refresh)
+        frames.append(parse_timeseries(payload, names))
+        fetched.append(stamp)
+    series, quality = align_batches(*frames)
+    monthly = to_monthly(series, start, end)
+    ranks = rank_months(monthly, geo, start, end)
+    monthly.index.name = 'month'
+    return monthly, ranks, {**quality, 'fetched_at': min(fetched), 'end': str(end)}
+
+
+def live(geo, hours=24, refresh=False):
+    payload, stamp = request_data({'engine':'google_trends_trending_now', 'geo':geo, 'hours':hours, 'hl':'en'}, 600, refresh)
+    rows = []
+    for item in payload.get('trending_searches', []):
+        rows.append({'query':item.get('query'), 'search_volume':item.get('search_volume'), 'increase_percentage':item.get('increase_percentage'), 'active':item.get('active'), 'categories':', '.join(c.get('name','') for c in item.get('categories', [])), 'started_utc':pd.to_datetime(item.get('start_timestamp'), unit='s', utc=True, errors='coerce')})
+    df = pd.DataFrame(rows, columns=['query','search_volume','increase_percentage','active','categories','started_utc'])
+    return df, stamp
