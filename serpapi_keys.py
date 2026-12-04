@@ -92,3 +92,28 @@ def quota_exhausted(response_data):
     if any(s in detail for s in ('hourly', 'throughput', 'per hour', 'rate limit', 'too many requests', 'retry after')):
         return False
     return any(s in detail for s in ('run out of searches', 'ran out of searches', 'out of searches', 'no searches left', 'no searches remaining', 'monthly search limit', 'monthly quota exhausted', 'search credits exhausted'))
+
+
+# MENA_SERPAPI_DIAGNOSTICS_V1
+
+def account_diagnostics():
+    """Check configured slots using SerpApi's free Account API; return no secrets."""
+    import requests
+    pool = configured_pool()
+    rows = []
+    for label, key in pool.slots:
+        try:
+            response = requests.get('https://serpapi.com/account.json', params={'api_key': key}, timeout=(5, 10), allow_redirects=False)
+            data = response.json()
+            if response.status_code != 200 or not isinstance(data, dict) or data.get('error'):
+                rows.append({'Key': label, 'Status': f'Account check failed (HTTP {response.status_code})', 'Searches left': None})
+                continue
+            status = data.get('account_status')
+            safe_status = 'Active' if isinstance(status, str) and status.casefold() == 'active' else 'Account status not confirmed'
+            remaining = data.get('total_searches_left', data.get('plan_searches_left'))
+            if not isinstance(remaining, int) or isinstance(remaining, bool):
+                remaining = None
+            rows.append({'Key': label, 'Status': safe_status, 'Searches left': remaining})
+        except (requests.RequestException, ValueError):
+            rows.append({'Key': label, 'Status': 'Account check unavailable', 'Searches left': None})
+    return rows

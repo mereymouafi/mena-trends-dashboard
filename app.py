@@ -7,7 +7,7 @@ import streamlit as st
 from config import COUNTRIES, INDUSTRIES, START, END, MIN_DATE, BATCHES, QUERY_GROUPS, INDUSTRY_GROUPS
 from trends import historical, live, TrendsError
 from gtab_engine import historical_gtab
-from serpapi_keys import configured_pool, save_primary_key, use_key_pool
+from serpapi_keys import configured_pool, save_primary_key, use_key_pool, account_diagnostics
 
 st.set_page_config(page_title='MENA Trends Intelligence', page_icon='📊', layout='wide')
 # Streamlit may load secrets lazily. Copy only the expected server-side settings.
@@ -42,6 +42,16 @@ with st.sidebar:
     if cloud.cloud_deployment():
         with st.expander('SerpApi API key'):
             st.caption('Hosted app: change API keys in Streamlit Manage app → Settings → Secrets.')
+            # MENA_SERPAPI_DIAGNOSTICS_V1
+            st.caption(f'Configured unique key slots: {len(configured_pool().slots)}')
+            st.caption('Monthly quota failover: ' + ('enabled' if configured_pool().allow_quota_failover else 'disabled'))
+            if st.button('Check configured keys', key='serpapi_account_diagnostics'):
+                with st.spinner('Checking SerpApi accounts…'):
+                    rows = account_diagnostics()
+                if rows:
+                    st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
+                else:
+                    st.warning('No SerpApi keys configured.')
     else:
         with st.expander('SerpApi API key'):
             with st.form('serpapi_primary_key_settings', clear_on_submit=True):

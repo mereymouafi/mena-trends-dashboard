@@ -2,6 +2,7 @@
 from contextlib import closing
 import hashlib
 import json
+import re
 import sqlite3
 import time
 from datetime import date, datetime, timezone
@@ -21,6 +22,32 @@ URL = 'https://serpapi.com/search.json'
 
 class TrendsError(Exception):
     pass
+
+
+# MENA_SERPAPI_DIAGNOSTICS_V1
+
+def _error_summary(data):
+    """Return only safe categories and a validated search ID, never raw provider text."""
+    if not isinstance(data, dict):
+        return 'Unexpected response format.'
+    detail = str(data.get('error', '')).casefold()
+    if quota_exhausted(data):
+        reason = 'Account search quota exhausted.'
+    elif any(s in detail for s in ('hourly', 'throughput', 'rate limit', 'too many requests')):
+        reason = 'Rate limit reached; wait before retrying.'
+    elif any(s in detail for s in ('no results', 'no data', 'not enough data', 'not enough search', 'no search results')):
+        reason = 'Google Trends returned no results for this query.'
+    elif 'invalid api key' in detail:
+        reason = 'Invalid API key.'
+    elif any(s in detail for s in ('invalid parameter', 'missing parameter', 'invalid date', 'invalid query')):
+        reason = 'Invalid search parameters.'
+    else:
+        reason = 'Provider reported a search error; inspect its search history for details.'
+    meta = data.get('search_metadata')
+    search_id = meta.get('id') if isinstance(meta, dict) else None
+    if isinstance(search_id, str) and re.fullmatch(r'[a-fA-F0-9]{24}', search_id):
+        reason += f' Search ID: {search_id}.'
+    return reason
 
 
 def request_data(params, ttl, refresh=False, before_http=None):
@@ -48,7 +75,7 @@ def request_data(params, ttl, refresh=False, before_http=None):
     while True:
         slot = pool.current()
         if slot is None:
-            raise TrendsError('No usable SerpApi keys remain for this run. Check API key settings and account status.')
+            raise TrendsError('No usable SerpApi keys remain for this run. ' + '; '.join(pool.events))
         label, api_key = slot
         # Count EVERY attempted HTTP request, including failed credentials.
         if before_http is not None:
@@ -64,14 +91,21 @@ def request_data(params, ttl, refresh=False, before_http=None):
             data = response.json()
         except ValueError:
             raise TrendsError(f'SerpApi returned invalid JSON (HTTP {response.status_code}).') from None
-        if response.status_code == 429:
-            if pool.allow_quota_failover and quota_exhausted(data):
-                pool.reject('account search quota exhausted (HTTP 429)')
+        status = response.status_code
+        detail = str(data.get('error', '')).strip().casefold() if isinstance(data, dict) else ''
+        # Recognize explicit credential errors even if embedded in an HTTP 200 response.
+        if status == 200 and (detail == 'invalid api key' or detail.startswith('invalid api key.')):
+            pool.reject('invalid API key (HTTP 200 error payload)')
+            continue
+        if status in (200, 429) and quota_exhausted(data):
+            if pool.allow_quota_failover:
+                pool.reject(f'account search quota exhausted (HTTP {status})')
                 continue
-            raise TrendsError('SerpApi HTTP 429: rate limit or search quota reached. Check your account and respect any retry interval. No automatic rotation for hourly rate limits.')
-        if not 200 <= response.status_code < 300 or not isinstance(data, dict) or data.get('error'):
-            # Do not echo arbitrary server text or URLs that could contain credentials.
-            raise TrendsError(f'SerpApi HTTP {response.status_code}: request failed. Check parameters or account status in SerpApi.')
+            raise TrendsError(f'SerpApi {label} HTTP {status}: account search quota exhausted. Quota failover is disabled.')
+        if status == 429:
+            raise TrendsError(f'SerpApi {label} HTTP 429: rate limit or quota reached. Respect retry interval; no automatic rotation for hourly or ambiguous limits.')
+        if not 200 <= status < 300 or not isinstance(data, dict) or data.get('error'):
+            raise TrendsError(f'SerpApi {label} HTTP {status}: {_error_summary(data)} Configured key slots: {len(pool.slots)}.')
         break
     # Retain only public payload fields, not metadata URLs that may contain credentials.
     data = {k: data[k] for k in ('interest_over_time', 'trending_searches') if k in data}
